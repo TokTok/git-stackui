@@ -1,0 +1,6 @@
+---
+restylers:
+  - rustfmt:
+      image: "toxchat/restylers:rustfmt"
+      arguments: ["--edition=2024"]
+  - "*"

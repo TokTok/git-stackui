@@ -1,0 +1,7 @@
+---
+source: git-stackui/test/cli_output_tests.rs
+expression: clean_output
+---
+* main
+    feat1
+      feat2 [DIVERGED]
