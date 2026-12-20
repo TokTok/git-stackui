@@ -418,6 +418,17 @@ pub fn build_cascade_plan<P: AsRef<Path>>(path: P, branch_name: &str) -> anyhow:
         } else if branch.original_parent.is_none() {
             if let Some(h_parent) = branch.heuristic_parent.clone() {
                 crate::engine::topology::apply_move(&mut intents, &branch.name, Some(h_parent))?;
+            } else if target_oid.is_some_and(|t_oid| {
+                git.repo()
+                    .is_ok_and(|repo| repo.merge_base(branch.oid, t_oid).is_ok())
+            }) {
+                // No branch is left where this one starts, e.g. after a submit. Move it
+                // onto the target.
+                crate::engine::topology::apply_move(
+                    &mut intents,
+                    &branch.name,
+                    Some(branch_name.to_string()),
+                )?;
             } else {
                 skipped_branches.push(branch.name.clone());
             }

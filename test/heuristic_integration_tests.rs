@@ -106,3 +106,66 @@ fn test_integration_converge_operation() {
         "feat2 should be rebased onto new feat1"
     );
 }
+
+#[test]
+fn test_integration_own_remote_copy_is_no_heuristic_parent() {
+    let (dir, repo, main) = setup_repo();
+    let path_str = dir.path().to_str().unwrap();
+    let origin_dir = tempfile::tempdir().unwrap();
+    run_git(origin_dir.path().to_str().unwrap(), &["init", "--bare"]);
+    run_git(
+        path_str,
+        &[
+            "remote",
+            "add",
+            "origin",
+            origin_dir.path().to_str().unwrap(),
+        ],
+    );
+
+    run_git(path_str, &["checkout", "-b", "feat", &main]);
+    create_commit(&repo, "f.txt", "f", "feat");
+    run_git(path_str, &["push", "-u", "origin", "feat"]);
+
+    // Amended after the push, so origin/feat is an older copy of feat.
+    std::fs::write(dir.path().join("f.txt"), "f amended").unwrap();
+    run_git(path_str, &["commit", "--amend", "-m", "feat", "-a"]);
+
+    let git = RealGit::new(path_str).unwrap();
+    let (branches, _) = git.get_branches(None).unwrap();
+    let feat = branches.iter().find(|b| b.name == "feat").unwrap();
+    assert_eq!(feat.heuristic_parent, None);
+}
+
+#[test]
+fn test_integration_parent_wins_over_its_older_remote_copy() {
+    let (dir, repo, main) = setup_repo();
+    let path_str = dir.path().to_str().unwrap();
+    let origin_dir = tempfile::tempdir().unwrap();
+    run_git(origin_dir.path().to_str().unwrap(), &["init", "--bare"]);
+    run_git(
+        path_str,
+        &[
+            "remote",
+            "add",
+            "origin",
+            origin_dir.path().to_str().unwrap(),
+        ],
+    );
+
+    run_git(path_str, &["checkout", "-b", "parent", &main]);
+    create_commit(&repo, "p.txt", "p", "parent");
+    run_git(path_str, &["push", "-u", "origin", "parent"]);
+    std::fs::write(dir.path().join("p.txt"), "p amended").unwrap();
+    run_git(path_str, &["commit", "--amend", "-m", "parent", "-a"]);
+
+    // The child is on the amended parent. Only the remote copy is older.
+    run_git(path_str, &["checkout", "-b", "child"]);
+    create_commit(&repo, "c.txt", "c", "child");
+
+    let git = RealGit::new(path_str).unwrap();
+    let (branches, _) = git.get_branches(None).unwrap();
+    let child = branches.iter().find(|b| b.name == "child").unwrap();
+    assert_eq!(child.original_parent, Some("parent".to_string()));
+    assert_eq!(child.heuristic_parent, None);
+}

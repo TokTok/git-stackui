@@ -1,4 +1,4 @@
-use git_stackui::engine::{BranchIntent, Git, RealGit};
+use git_stackui::engine::{BranchIntent, Git, Operation, RealGit};
 use git_stackui::execute_plan;
 use git_stackui::testing::{create_commit, run_git, setup_repo};
 use std::collections::HashMap;
@@ -280,4 +280,57 @@ fn test_submit_middle_branch_in_stack() {
     // Verify it was correctly pushed to upstream master
     let upstream_master_oid = run_git(path_str, &["ls-remote", "upstream", &master]);
     assert!(upstream_master_oid.contains(&feat_b_oid));
+}
+
+#[test]
+fn test_submit_keeps_children_rebased_onto_the_submitted_branch() {
+    let (dir, repo, initial_branch) = setup_repo();
+    let path = dir.path().to_str().unwrap();
+    if initial_branch != "master" {
+        run_git(path, &["branch", "-m", &initial_branch, "master"]);
+    }
+
+    let remote_dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    for (remote, remote_dir) in ["origin", "upstream"].iter().zip(&remote_dirs) {
+        let remote_path = remote_dir.path().to_str().unwrap();
+        run_git(remote_path, &["init", "--bare"]);
+        run_git(path, &["remote", "add", remote, remote_path]);
+        run_git(path, &["push", remote, "master"]);
+    }
+
+    // feat-b and its child feat-c were pushed on master.
+    run_git(path, &["checkout", "-b", "feat-b", "master"]);
+    create_commit(&repo, "b.txt", "b", "Commit B");
+    let old_b = run_git(path, &["rev-parse", "HEAD"]);
+    run_git(path, &["checkout", "-b", "feat-c"]);
+    create_commit(&repo, "c.txt", "c", "Commit C");
+
+    run_git(path, &["checkout", "-b", "feat-a", "master"]);
+    create_commit(&repo, "a.txt", "a", "Commit A");
+
+    for branch in ["feat-a", "feat-b", "feat-c"] {
+        run_git(path, &["push", "-u", "origin", branch]);
+    }
+
+    // Then both moved onto feat-a, locally only.
+    run_git(path, &["rebase", "--onto", "feat-a", "master", "feat-b"]);
+    run_git(path, &["rebase", "--onto", "feat-b", &old_b, "feat-c"]);
+
+    let plan = git_stackui::build_submit_plan(path, "feat-a").unwrap();
+    for op in &plan.ops {
+        if let Operation::Rebase { branch, onto, .. } = op {
+            assert!(
+                !onto.starts_with("origin/"),
+                "{} would go onto the stale {}",
+                branch,
+                onto
+            );
+        }
+    }
+
+    git_stackui::apply_plan(path, &plan).unwrap();
+    assert_eq!(
+        run_git(path, &["log", "--format=%s", "master..feat-c"]),
+        "Commit C\nCommit B"
+    );
 }

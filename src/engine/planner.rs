@@ -213,6 +213,19 @@ impl<'a> PlanContext<'a> {
                     continue;
                 }
 
+                // Skip remote branches with a local branch. We rebase the local branch by
+                // name. A rebase from the remote branch would put it on old commits.
+                if branch_info.is_remote
+                    && intent.parent.is_none()
+                    && !intent.pending_localize
+                    && self
+                        .branch_map
+                        .get(get_local_name(branch_name))
+                        .is_some_and(|local| !local.is_remote)
+                {
+                    continue;
+                }
+
                 let effective_name = if branch_info.is_remote {
                     get_local_name(branch_name).to_string()
                 } else {
@@ -372,6 +385,9 @@ pub fn predict_conflicts(
 ) {
     let mut future_oids: HashMap<String, Oid> =
         branches.iter().map(|b| (b.name.clone(), b.oid)).collect();
+    // The trees of rebased branches. We keep the old commits in `future_oids` to find merge
+    // bases.
+    let mut future_trees: HashMap<String, Oid> = HashMap::new();
 
     for (i, op) in plan.iter_mut().enumerate() {
         match op {
@@ -379,6 +395,7 @@ pub fn predict_conflicts(
                 if let Some(branch_oid) = future_oids.get(branch).copied() {
                     future_oids.insert(target.clone(), branch_oid);
                 }
+                move_tree(&mut future_trees, branch, target);
                 if let Some(p) = progress {
                     p(i, None);
                 }
@@ -393,16 +410,25 @@ pub fn predict_conflicts(
                     future_oids.get(branch).copied(),
                     future_oids.get(onto).copied(),
                 );
-                let base_oid = upstream.as_ref().and_then(|u| Oid::from_str(u).ok());
-                let res = if let (Some(b_oid), Some(o_oid)) = (branch_oid, onto_oid) {
-                    git.check_conflict_between(b_oid, o_oid, base_oid).ok()
+                let onto_tree = onto_oid.map(|o| *future_trees.get(onto).unwrap_or(&o));
+                let tree = if let (Some(b_oid), Some(o_oid), Some(o_tree)) =
+                    (branch_oid, onto_oid, onto_tree)
+                {
+                    let base_oid = match upstream.as_ref().and_then(|u| Oid::from_str(u).ok()) {
+                        Some(oid) => Some(oid),
+                        None => git.merge_base(b_oid, o_oid).ok(),
+                    };
+                    let b_tree = *future_trees.get(branch).unwrap_or(&b_oid);
+                    base_oid.and_then(|base| git.merged_tree(base, o_tree, b_tree).ok())
                 } else {
                     None
                 };
+                let res = tree.map(|t| t.is_none());
                 *predicted_conflict = res;
 
-                if let Some(o_oid) = onto_oid {
-                    future_oids.insert(branch.clone(), o_oid);
+                // After a conflict, we only know that the branch starts from `onto`.
+                if let Some(t) = tree.flatten().or(onto_tree) {
+                    future_trees.insert(branch.clone(), t);
                 }
 
                 if let Some(p) = progress {
@@ -428,6 +454,7 @@ pub fn predict_conflicts(
                 if let Some(o_oid) = onto_oid {
                     future_oids.insert(branch.clone(), o_oid);
                 }
+                move_tree(&mut future_trees, onto, branch);
 
                 if let Some(p) = progress {
                     p(i, res);
@@ -438,6 +465,7 @@ pub fn predict_conflicts(
                     && let Some(u_oid) = b_info.upstream_oid
                 {
                     future_oids.insert(branch.clone(), u_oid);
+                    future_trees.remove(branch);
                 }
                 if let Some(p) = progress {
                     p(i, None);
@@ -447,6 +475,7 @@ pub fn predict_conflicts(
                 if let Some(branch_oid) = future_oids.get(branch).copied() {
                     let local_name = crate::engine::types::get_local_name(branch);
                     future_oids.insert(local_name.to_string(), branch_oid);
+                    move_tree(&mut future_trees, branch, local_name);
                 }
                 if let Some(p) = progress {
                     p(i, None);
@@ -455,6 +484,7 @@ pub fn predict_conflicts(
             Operation::Rename { branch, new_name } => {
                 if let Some(branch_oid) = future_oids.get(branch).copied() {
                     future_oids.insert(new_name.clone(), branch_oid);
+                    move_tree(&mut future_trees, branch, new_name);
                 }
                 if let Some(p) = progress {
                     p(i, None);
@@ -467,6 +497,14 @@ pub fn predict_conflicts(
             }
         }
     }
+}
+
+/// Give `to` the future tree of `from`, or none if `from` has none.
+fn move_tree(future_trees: &mut HashMap<String, Oid>, from: &str, to: &str) {
+    match future_trees.get(from).copied() {
+        Some(tree) => future_trees.insert(to.to_string(), tree),
+        None => future_trees.remove(to),
+    };
 }
 
 fn resolve_oid(

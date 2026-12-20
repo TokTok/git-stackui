@@ -429,6 +429,48 @@ fn tier_a_un_anchored_branches_reported_in_skipped() {
 }
 
 #[test]
+fn tier_a_branches_on_an_older_main_commit_follow_main() {
+    // Main moves on as after a submit. No branch is left where `Old` starts.
+    let fx = setup_with_remotes();
+    stack_branch(&fx, "Old", &fx.main_branch, "o.txt", "old");
+    stack_branch(&fx, "OldChild", "Old", "c.txt", "child");
+    run_git(&fx.path, &["checkout", "-q", &fx.main_branch]);
+    let new_main = commit_file(&fx.path, "s.txt", "submitted", "submitted commit");
+    for remote in ["origin", "upstream"] {
+        run_git(
+            &fx.path,
+            &["push", "-q", remote, &format!("HEAD:{}", fx.main_branch)],
+        );
+    }
+
+    let plan = build_cascade_plan(fx.p(), &fx.main_branch).unwrap();
+    assert!(
+        plan.skipped_branches.is_empty(),
+        "skipped: {:?}\nops: {:?}",
+        plan.skipped_branches,
+        plan.ops
+    );
+
+    assert_all_ok(&apply_plan(fx.p(), &plan).unwrap());
+    assert_eq!(merge_base(&fx.path, "Old", &fx.main_branch), new_main);
+    assert_eq!(
+        merge_base(&fx.path, "OldChild", "Old"),
+        tip(&fx.path, "Old")
+    );
+    assert_eq!(
+        run_git(
+            &fx.path,
+            &[
+                "log",
+                "--format=%s",
+                &format!("{}..OldChild", fx.main_branch)
+            ]
+        ),
+        "commit on OldChild\ncommit on Old"
+    );
+}
+
+#[test]
 fn tier_b_keeps_a_child_on_its_rewritten_parent() {
     let fx = setup_with_remotes();
     // Push a stale ref at base; after base moves, this ref is the nearest ancestor.
@@ -1109,6 +1151,30 @@ fn tier_d_predicted_clean_actually_applies_cleanly() {
 
     let results = apply_plan(fx.p(), &plan).unwrap();
     assert_all_ok(&results);
+}
+
+#[test]
+fn tier_d_child_changing_its_parent_lines_is_predicted_clean() {
+    // B changes the line that A changes. On the rebased A, B applies cleanly.
+    let fx = setup_with_remotes();
+    stack_branch(&fx, "A", &fx.main_branch, "f.txt", "from A\n");
+    stack_branch(&fx, "B", "A", "f.txt", "from B\n");
+    advance_upstream(&fx, "unrelated.txt", "u\n", "unrelated upstream change");
+
+    let plan = build_cascade_plan(fx.p(), &fx.main_branch).unwrap();
+
+    use git_stackui::engine::Operation;
+    for op in &plan.ops {
+        if let Operation::Rebase {
+            branch,
+            predicted_conflict,
+            ..
+        } = op
+        {
+            assert_eq!(*predicted_conflict, Some(false), "{}: {:?}", branch, op);
+        }
+    }
+    assert_all_ok(&apply_plan(fx.p(), &plan).unwrap());
 }
 
 #[test]

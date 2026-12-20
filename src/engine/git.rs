@@ -1,6 +1,6 @@
 use crate::diff_utils;
 use crate::engine::refs::RebaseOutcome;
-use crate::engine::types::{BranchInfo, CommitInfo, SplitData};
+use crate::engine::types::{BranchInfo, CommitInfo, SplitData, get_local_name};
 use crate::patch_utils;
 use crate::topology::HistoryContext;
 use git2::{BranchType, Oid, Repository};
@@ -25,6 +25,10 @@ pub trait Git: Send + Sync {
         oid_b: Oid,
         base_oid: Option<Oid>,
     ) -> anyhow::Result<bool>;
+    /// Merge the changes from `base` to `branch` into `onto`. Each is a commit or a tree.
+    /// Return the merged tree, or `None` on a conflict.
+    fn merged_tree(&self, base: Oid, onto: Oid, branch: Oid) -> anyhow::Result<Option<Oid>>;
+    fn merge_base(&self, a: Oid, b: Oid) -> anyhow::Result<Oid>;
     fn is_descendant(&self, ancestor: Oid, descendant: Oid) -> anyhow::Result<bool>;
     /// Rebase `branch` without checkout unless currently checked out.
     fn rebase(
@@ -105,6 +109,7 @@ impl RealGit {
         branch_to_oid: &HashMap<String, Oid>,
         main_oids: &[Oid],
     ) -> (Option<String>, Option<Oid>) {
+        let is_remote = |name: &str| repo.find_branch(name, BranchType::Remote).is_ok();
         let mut heuristic_parent = None;
         let mut heuristic_upstream_oid = None;
 
@@ -122,18 +127,28 @@ impl RealGit {
                     && let Some(summary) = commit.summary()
                     && let Some(candidates) = summary_to_branches.get(summary)
                 {
-                    // Not ourselves, and not a descendant (that would be a cycle).
+                    // Not ourselves or our remote copy, and not a descendant (that would be a
+                    // cycle).
                     let candidates: Vec<&String> = candidates
                         .iter()
                         .filter(|other| {
                             *other != branch_name
+                                && !(is_remote(other) && get_local_name(other) == branch_name)
                                 && !branch_to_oid.get(*other).is_some_and(|&o_oid| {
                                     repo.graph_descendant_of(o_oid, oid).unwrap_or(false)
                                 })
                         })
                         .collect();
-                    let Some(other_branch) =
-                        Self::closest_candidate(repo, oid, &candidates, branch_to_oid)
+                    // Prefer a local branch at this commit. A remote branch with the same
+                    // summary may be an old copy of it.
+                    let at_commit = candidates
+                        .iter()
+                        .find(|other| {
+                            !is_remote(other) && branch_to_oid.get(**other) == Some(&commit_oid)
+                        })
+                        .copied();
+                    let Some(other_branch) = at_commit
+                        .or_else(|| Self::closest_candidate(repo, oid, &candidates, branch_to_oid))
                     else {
                         continue;
                     };
@@ -831,23 +846,27 @@ impl Git for RealGit {
         parent_oid: Oid,
         base_oid: Option<Oid>,
     ) -> anyhow::Result<bool> {
-        let repo = self.repo()?;
-        let our_commit = repo.find_commit(branch_oid)?;
-        let their_commit = repo.find_commit(parent_oid)?;
-
-        let index = if let Some(b_oid) = base_oid {
-            let base_commit = repo.find_commit(b_oid)?;
-            repo.merge_trees(
-                &base_commit.tree()?,
-                &their_commit.tree()?,
-                &our_commit.tree()?,
-                None,
-            )?
-        } else {
-            repo.merge_commits(&their_commit, &our_commit, None)?
+        let base_oid = match base_oid {
+            Some(oid) => oid,
+            None => self.merge_base(branch_oid, parent_oid)?,
         };
+        Ok(self
+            .merged_tree(base_oid, parent_oid, branch_oid)?
+            .is_none())
+    }
 
-        Ok(index.has_conflicts())
+    fn merged_tree(&self, base: Oid, onto: Oid, branch: Oid) -> anyhow::Result<Option<Oid>> {
+        let repo = self.repo()?;
+        let tree = |oid| repo.find_object(oid, None)?.peel_to_tree();
+        let mut index = repo.merge_trees(&tree(base)?, &tree(onto)?, &tree(branch)?, None)?;
+        if index.has_conflicts() {
+            return Ok(None);
+        }
+        Ok(Some(index.write_tree_to(&repo)?))
+    }
+
+    fn merge_base(&self, a: Oid, b: Oid) -> anyhow::Result<Oid> {
+        Ok(self.repo()?.merge_base(a, b)?)
     }
 
     fn is_descendant(&self, ancestor: Oid, descendant: Oid) -> anyhow::Result<bool> {

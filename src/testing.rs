@@ -114,6 +114,7 @@ pub struct MockGit {
     pub current_branch: String,
     pub rebase_calls: Arc<Mutex<Vec<(String, String)>>>,
     pub check_conflict_between_calls: Arc<Mutex<Vec<(git2::Oid, git2::Oid)>>>,
+    pub merged_tree_calls: Arc<Mutex<Vec<(git2::Oid, git2::Oid)>>>,
 }
 
 impl MockGit {
@@ -123,6 +124,7 @@ impl MockGit {
             current_branch: "master".to_string(),
             rebase_calls: Arc::new(Mutex::new(Vec::new())),
             check_conflict_between_calls: Arc::new(Mutex::new(Vec::new())),
+            merged_tree_calls: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -168,6 +170,20 @@ impl Git for MockGit {
             .unwrap()
             .push((oid_a, oid_b));
         Ok(false)
+    }
+
+    fn merged_tree(
+        &self,
+        _base: git2::Oid,
+        onto: git2::Oid,
+        branch: git2::Oid,
+    ) -> anyhow::Result<Option<git2::Oid>> {
+        self.merged_tree_calls.lock().unwrap().push((branch, onto));
+        Ok(Some(onto))
+    }
+
+    fn merge_base(&self, a: git2::Oid, _b: git2::Oid) -> anyhow::Result<git2::Oid> {
+        Ok(a)
     }
 
     fn is_descendant(&self, _ancestor: git2::Oid, _descendant: git2::Oid) -> anyhow::Result<bool> {

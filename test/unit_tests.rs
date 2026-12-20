@@ -1,10 +1,10 @@
-use git2::Oid;
 use git_stackui::engine::{
     BranchInfo, BranchIntent, HistoryContext, Operation, RepositorySnapshot, apply_move,
     calculate_plan, flatten_branches, is_descendant,
 };
 use git_stackui::state::{AppState, ConflictCheckState, Effect, Msg, SidebarState};
 use git_stackui::testing::MockGit;
+use git2::Oid;
 use std::collections::HashMap;
 
 fn make_branch(name: &str, oid: Oid, parent: Option<&str>) -> BranchInfo {
@@ -945,7 +945,7 @@ fn test_predict_conflicts_simulation() {
     predict_conflicts(&mut plan, &mock_git, &branches_with_other, None);
 
     // Verify that the rebase check used the OID of "feat" (the new master), not the old master OID
-    let calls = mock_git.check_conflict_between_calls.lock().unwrap();
+    let calls = mock_git.merged_tree_calls.lock().unwrap();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0], (oid_o, oid_f)); // (branch_oid, onto_oid)
 }
@@ -1052,9 +1052,9 @@ fn test_split_mode_cancellation() {
 
 #[test]
 fn test_calculate_plan_upstream_mismatch() {
-    use git2::Oid;
     use git_stackui::engine::types::{BranchInfo, BranchIntent, Operation, RepositorySnapshot};
     use git_stackui::engine::{HistoryContext, calculate_plan};
+    use git2::Oid;
     use std::collections::HashMap;
 
     let oid_m = Oid::from_bytes(&[1; 20]).unwrap();
